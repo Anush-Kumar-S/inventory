@@ -1,0 +1,67 @@
+# Round 1 pipeline: reconstructed from the failing run. Replace the <placeholders> before use.
+pipeline:
+  id: inventory_blue_green
+  name: Inventory Blue-Green Deploy
+  description: Blue-green deployment pipeline for inventory app using kubectl commands
+  inputs:
+    image_tag:
+      type: string
+      default: latest
+  stages:
+    - id: deploy_inventory
+      name: Deploy Inventory
+      runtime:
+        kubernetes: {}
+        delegate:
+          - <your_delegate>
+      service:
+        items:
+          - id: inventory_service
+      environment:
+        items:
+          - id: inventory_env
+            deploy-to: inventory_k8s_infra
+      steps:
+        - id: deploy_green
+          name: Deploy Green Version
+          run:
+            container:
+              image: alpine/k8s:1.31.4
+              connector: <your_docker_connector>
+            script: |-
+              kubectl apply -f /harness/manifest/k8s-deploy.yaml --record
+              kubectl set image deployment/inventory inventory=ghcr.io/sonichigo/bbqbookkeeper:latest
+              kubectl rollout status deployment/inventory --timeout=300s
+        - id: verify_green
+          name: Verify Green Deployment
+          run:
+            container:
+              image: alpine/k8s:1.31.4
+              connector: <your_docker_connector>
+            script: |-
+              kubectl get pods -l app=inventory
+              kubectl wait --for=condition=ready pod -l app=inventory --timeout=120s
+        - id: swap_traffic
+          name: Swap Traffic to Green
+          run:
+            container:
+              image: alpine/k8s:1.31.4
+              connector: <your_docker_connector>
+            script: |-
+              kubectl patch service inventory -p '{"spec":{"selector":{"version":"green"}}}'
+      rollback:
+        - id: rollback_deployment
+          name: Rollback to Blue
+          run:
+            container:
+              image: alpine/k8s:1.31.4
+              connector: <your_docker_connector>
+            script: |-
+              kubectl rollout undo deployment/inventory
+              kubectl patch service inventory -p '{"spec":{"selector":{"version":"blue"}}}'
+      on-failure:
+        errors: all
+        action: stage-rollback
+      platform:
+        os: linux
+        arch: arm64

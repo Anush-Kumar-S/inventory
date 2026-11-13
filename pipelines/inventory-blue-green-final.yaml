@@ -1,0 +1,92 @@
+# Final pipeline: clone step, preflight check, schema-aware verify. Replace the <placeholders> before use.
+# Simplified blue-green: only the "good" version is deployed.
+pipeline:
+  id: inventory_blue_green
+  name: Inventory Blue-Green Deploy
+  description: Blue-green deployment pipeline for inventory app using kubectl commands
+  stages:
+    - id: deploy_inventory
+      name: Deploy Inventory
+      runtime:
+        kubernetes: {}
+        delegate:
+          - <your_delegate>
+      service:
+        items:
+          - id: inventory_service
+      environment:
+        items:
+          - id: inventory_env
+            deploy-to: inventory_k8s_infra
+      steps:
+        - id: clone_manifests
+          name: Clone Manifests
+          clone:
+            connector: <your_github_connector>
+            repo: <your_github_user>/inventory
+            ref:
+              type: branch
+              name: main
+            clonedir: /harness/manifests
+        - id: preflight
+          name: Preflight Checks
+          run:
+            container:
+              image: alpine/k8s:1.31.4   # pinned tag; match it to your cluster's Kubernetes version
+              connector: <your_docker_connector>
+            script: |-
+              set -e
+              kubectl get svc postgres-dbops -n default > /dev/null || { echo "postgres-dbops service missing"; exit 1; }
+              kubectl get endpoints postgres-dbops -n default -o jsonpath='{.subsets[*].addresses[*].ip}' | grep -q . || { echo "postgres-dbops has no ready endpoints"; exit 1; }
+        - id: deploy_green
+          name: Deploy Green Version
+          run:
+            container:
+              image: alpine/k8s:1.31.4
+              connector: <your_docker_connector>
+            script: |-
+              kubectl get deployments -A | grep -i bbq || echo "No bbq deployments found"
+              kubectl apply -f /harness/manifests/k8s/k8s-deploy-good.yaml -n default
+              kubectl rollout status deployment/bbqbookeeper-web-good -n default --timeout=300s
+        - id: verify_green
+          name: Verify Green Deployment
+          run:
+            container:
+              image: alpine/k8s:1.31.4
+              connector: <your_docker_connector>
+            script: |-
+              set -e
+              kubectl get pods -l app=bbqinventoryapp,version=good -n default
+              kubectl wait --for=condition=ready pod -l app=bbqinventoryapp,version=good -n default --timeout=120s
+              sleep 20
+              ERRS=$(kubectl logs -l app=bbqinventoryapp,version=good -n default -c bbqinventoryapp --since=20s --tail=-1 | grep -c "does not exist" || true)
+              echo "schema errors in the last 20s: $ERRS"
+              [ "$ERRS" -eq 0 ] || { echo "app is up but the schema is missing"; exit 1; }
+        - id: swap_traffic
+          name: Swap Traffic to Green
+          run:
+            container:
+              image: alpine/k8s:1.31.4
+              connector: <your_docker_connector>
+            script: |-
+              kubectl patch service bbqbookkeeper-web-good -n default -p '{"spec":{"selector":{"app":"bbqinventoryapp","version":"good"}}}'
+              kubectl get endpoints bbqbookkeeper-web-good -n default
+      rollback:
+        - id: rollback_deployment
+          name: Roll Back Deployment
+          run:
+            container:
+              image: alpine/k8s:1.31.4
+              connector: <your_docker_connector>
+            script: |-
+              if kubectl get deployment/bbqbookeeper-web-good -n default > /dev/null 2>&1; then
+                kubectl rollout undo deployment/bbqbookeeper-web-good -n default
+              else
+                echo "No existing deployment found, skipping rollback"
+              fi
+      on-failure:
+        errors: all
+        action: stage-rollback
+      platform:
+        os: linux
+        arch: arm64
