@@ -221,7 +221,7 @@ databaseChangeLog:
                 (ARRAY['Seattle','Portland','Austin','Nashville','San Francisco',
                        'Chicago','Dallas','Miami','Denver','Phoenix'])
                     [floor(random()*10+1)]
-              FROM generate_series(1, 50000);
+              FROM generate_series(1, 45000);
   - changeSet:
       id: bad-4-seed-suppliers
       author: bbqbookkeeper
@@ -274,7 +274,7 @@ databaseChangeLog:
                        'Smoked Turkey','Burnt Ends','Pork Belly','Hot Chicken','Jalapeño Sausage'])
                     [floor(random()*10+1)],
                 floor(random()*7+1)::int
-              FROM generate_series(1, 50000);
+              FROM generate_series(1, 45000);
   # ── GOOD state ───────────────────────────────────────────────────────────────
   - changeSet:
       id: good-1-create-indexes
