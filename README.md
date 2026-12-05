@@ -635,3 +635,8 @@ kubectl delete -f postgres.yaml
 2. Run pipeline once
 3. Service YAML: `k8s-deploy.yml` → `k8s-deploy-bad.yml`
 4. Ready to demo
+
+### PR Diff Checker (Harness)
+Every pull request is checked by the Harness `PR Diff checker` pipeline (`.harness/diff-checker.yml`).
+A Worker Agent reads the PR diff, gives a risk level (LOW, MEDIUM or HIGH), writes a 3-step test plan,
+and posts it as a comment on the PR. The gate fails if the risk is HIGH or the agent could not finish.
