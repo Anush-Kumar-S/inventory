@@ -1,0 +1,202 @@
+pipeline:
+  id: PR_Diff_checker
+  name: PR Diff checker
+  description: A Worker Agent reviews a pull request for release risk, writes a test plan, comments it on the PR, and a gate decides if the PR can go on. CI only, runs on Harness cloud.
+  tags:
+    ai_generated: ""
+  inputs:
+    target_repo:
+      type: string
+      description: GitHub repo the agent reviews (owner/name)
+      default: Sonichigo/inventory
+    pr_number:
+      type: string
+      description: Pull request number. Set by the GitHub trigger. Leave empty to review the latest commit on main and skip the PR comment.
+      default: ""
+    github_token:
+      type: secret
+      description: Harness secret holding a GitHub token that can read the repo and write PR comments (pull requests write).
+  stages:
+    - id: build
+      name: Build And Check
+      runtime: cloud
+      steps:
+        - id: build_check
+          name: Install Build And Start
+          run:
+            container:
+              image: node:22-bookworm
+              connector: animesh_dockerhub
+              pull: if-not-exists
+            script: |-
+              set -e
+              MCP=$(find /harness -maxdepth 5 -type d -name mcp-server | head -1)
+              if [ -z "$MCP" ]; then
+                echo "mcp-server folder not found. Files in /harness:"
+                find /harness -maxdepth 3 | head -40
+                exit 1
+              fi
+              cd "$MCP"
+              npm install --silent
+              npm run build
+              PORT=18081 NOTES_FILE=/tmp/notes.json node dist/index.js &
+              PID=$!
+              sleep 3
+              curl -sf http://localhost:18081/healthz
+              kill $PID
+      clone:
+        enabled: true
+        ref:
+          type: branch
+          name: main
+        repo: sonichigo/single-gateway
+        connector: animesh_gh
+    - id: review
+      name: Review And Gate
+      runtime: cloud
+      steps:
+        - name: clone_target
+          id: clone_target
+          build:
+            uses: gitCloneStep
+            with:
+              connector: animesh_gh
+              repo_name: ${{ inputs.target_repo }}
+              build:
+                target: Git Branch
+                branch: main
+        - id: link_target
+          name: Prepare PR Diff
+          run:
+            container:
+              image: node:22-bookworm
+              connector: animesh_dockerhub
+            env:
+              TARGET_REPO: ${{ inputs.target_repo }}
+              PR_NUMBER: ${{ inputs.pr_number }}
+              GH_TOKEN: ${{ inputs.github_token }}
+            script: |-
+              set -e
+              DIR="/harness/$(basename "$TARGET_REPO")"
+              ls -d "$DIR/.git"
+              git config --global --add safe.directory '*'
+              git config --global user.email "pr-diff-checker@harness.io"
+              git config --global user.name "PR Diff checker"
+              cd "$DIR"
+              if [ -n "$PR_NUMBER" ]; then
+                # Fold the whole PR into one commit on top of main, so the agent's
+                # `git diff HEAD~1` shows exactly what the PR changes.
+                git fetch --depth=50 "https://x-access-token:${GH_TOKEN}@github.com/${TARGET_REPO}.git" "pull/${PR_NUMBER}/head:pr-${PR_NUMBER}"
+                git checkout -B review-base origin/main
+                git merge --squash "pr-${PR_NUMBER}"
+                git commit -m "PR #${PR_NUMBER} (squashed for review)" --allow-empty
+              fi
+              # The agent template reads the diff from /harness/target.
+              ln -sfn "$DIR" /harness/target
+              git -C /harness/target log --oneline -3
+              git -C /harness/target diff HEAD~1 --stat
+        - id: change_risk_review
+          name: Review Risk And Plan Tests
+          template:
+            uses: ca_change_risk_test_planner@1.0.0
+        - id: Read_Agent_Result
+          name: Read Agent Result
+          run:
+            container:
+              image: node:22-bookworm
+              connector: animesh_dockerhub
+            script: |-
+              set -e
+              cat > /tmp/normalize.js <<'EOF'
+              const fs = require("fs");
+              const dir = "/harness/.agent/output/";
+              const keys = ["TASK_SUCCESS", "RISK_LEVEL", "REVIEW_SUMMARY", "TEST_PLAN", "GATE_DECISION"];
+              const r = {};
+              const find = (o, k) => {
+                if (o && typeof o === "object") {
+                  if (k in o) return o[k];
+                  for (const v of Object.values(o)) { const x = find(v, k); if (x !== undefined) return x; }
+                }
+              };
+              // 1. Structured file, if the agent wrote one.
+              try {
+                const j = JSON.parse(fs.readFileSync(dir + "task_output.json", "utf8"));
+                for (const k of keys) { const v = find(j, k); if (v !== undefined && v !== null) r[k] = String(v).trim(); }
+              } catch (e) { console.log("task_output.json not usable: " + e.message); }
+              // 2. Fall back to the agent's text result.
+              let t = "";
+              try { t = fs.readFileSync(dir + "agent-combined-out.txt", "utf8"); } catch (e) { console.log("agent-combined-out.txt missing"); }
+              for (const k of keys) {
+                if (r[k]) continue;
+                const m = [...t.matchAll(new RegExp(k + "[:=][ \\t]*(.*)", "g"))].pop();
+                if (m && m[1].trim()) r[k] = m[1].replace(/[*`]/g, "").trim();
+              }
+              if (!r.REVIEW_SUMMARY && t) r.REVIEW_SUMMARY = t.split(/\n\s*\n/)[0].replace(/[*`]/g, "").trim();
+              if (!r.TEST_PLAN && t) r.TEST_PLAN = t.split("\n").filter((l) => /^\s*\d\.\s/.test(l)).map((l) => l.trim()).join("\n");
+              if (r.TASK_SUCCESS) r.TASK_SUCCESS = r.TASK_SUCCESS.toLowerCase();
+              if (r.RISK_LEVEL) r.RISK_LEVEL = r.RISK_LEVEL.toUpperCase();
+              if (r.GATE_DECISION) r.GATE_DECISION = r.GATE_DECISION.toUpperCase();
+              fs.writeFileSync("/harness/.agent/result.json", JSON.stringify(r, null, 2));
+              console.log(JSON.stringify(r, null, 2));
+              EOF
+              ls -la /harness/.agent/output/ || true
+              node /tmp/normalize.js
+        - id: Comment_On_PR
+          name: Comment On PR
+          run:
+            container:
+              image: node:22-bookworm
+              connector: animesh_dockerhub
+            env:
+              TARGET_REPO: ${{ inputs.target_repo }}
+              PR_NUMBER: ${{ inputs.pr_number }}
+              GH_TOKEN: ${{ inputs.github_token }}
+            script: |-
+              set -e
+              if [ -z "$PR_NUMBER" ]; then echo "No PR number, skipping the comment."; exit 0; fi
+              cat > /tmp/comment.js <<'EOF'
+              const fs = require("fs");
+              const r = JSON.parse(fs.readFileSync("/harness/.agent/result.json", "utf8"));
+              const risk = r.RISK_LEVEL || "HIGH";
+              const ok = r.TASK_SUCCESS === "true" && r.GATE_DECISION === "PASS" && risk !== "HIGH";
+              const plan = (r.TEST_PLAN || "").replace(/\s+(\d\.\s)/g, "\n$1").trim();
+              const body = [
+                "## PR Diff checker: " + (ok ? "PASS" : "FAIL") + " (risk: " + risk + ")",
+                "",
+                "**Review:** " + (r.REVIEW_SUMMARY || "No review text returned."),
+                "",
+                "**Proposed test plan** (not run):",
+                plan || "No test plan returned.",
+                "",
+                "_Posted by a Harness Worker Agent. The merge gate " + (ok ? "passed." : "failed.") + "_"
+              ].join("\n");
+              fs.writeFileSync("/tmp/comment.json", JSON.stringify({ body }));
+              EOF
+              node /tmp/comment.js
+              curl -sS -f -X POST \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${TARGET_REPO}/issues/${PR_NUMBER}/comments" \
+                -d @/tmp/comment.json | grep -E '"html_url"' | head -1
+        - id: Gate_The_Release
+          name: Gate The Release
+          run:
+            container:
+              image: node:22-bookworm
+              connector: animesh_dockerhub
+            script: |-
+              set -e
+              node -e '
+                const r = require("/harness/.agent/result.json");
+                console.log("TASK_SUCCESS=" + r.TASK_SUCCESS + " RISK_LEVEL=" + r.RISK_LEVEL + " GATE_DECISION=" + r.GATE_DECISION);
+                const pass = r.TASK_SUCCESS === "true" && r.GATE_DECISION === "PASS" && r.RISK_LEVEL && r.RISK_LEVEL !== "HIGH";
+                if (!pass) { console.log("Gate FAIL: agent did not complete, or reported FAIL or HIGH risk."); process.exit(1); }
+                console.log("Gate PASS: risk is " + r.RISK_LEVEL + ".");
+              '
+      clone:
+        enabled: false
+        ref:
+          type: branch
+          name: main
+        repo: cdfoundation/AI
+        connector: animesh_gh
